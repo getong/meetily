@@ -7,6 +7,7 @@ use std::time::Duration;
 /// Silero VAD only operates at 16kHz; input is resampled to this rate, and every
 /// sample count and timestamp inside this module is expressed in it.
 const VAD_SAMPLE_RATE: u32 = 16000;
+pub const LIVE_MAX_SEGMENT_DURATION_MS: u32 = 8_000;
 
 /// Represents a complete speech segment detected by VAD
 #[derive(Debug, Clone)]
@@ -17,9 +18,10 @@ pub struct SpeechSegment {
     pub confidence: f32,
 }
 
-/// Processes audio in 30ms chunks but returns complete speech segments
+/// Uses VAD speech segments for batch audio, or complete 8s windows for live audio.
 pub struct ContinuousVadProcessor {
     session: VadSession,
+    realtime: bool,
     chunk_size: usize,
     sample_rate: u32,
     buffer: Vec<f32>,
@@ -33,6 +35,14 @@ pub struct ContinuousVadProcessor {
 }
 
 impl ContinuousVadProcessor {
+    /// Preserve all live audio, including speech that Silero may classify as noise.
+    /// ASR performs speech filtering; dispatch never waits for a silence transition.
+    pub fn new_realtime(input_sample_rate: u32) -> Result<Self> {
+        let mut processor = Self::new(input_sample_rate, 500)?;
+        processor.realtime = true;
+        Ok(processor)
+    }
+
     pub fn new(input_sample_rate: u32, redemption_time_ms: u32) -> Result<Self> {
         crate::ensure_onnx_runtime_available()?;
 
@@ -48,9 +58,7 @@ impl ContinuousVadProcessor {
 
         // Use the caller's redemption time without additional capping. The batch
         // paths (`import.rs`, `retranscription.rs`) pass 2000ms to bridge natural
-        // pauses; the live path (`pipeline.rs`) passes 500ms to reduce pause-induced
-        // latency. A qualifying silence is still required; bounded uninterrupted-
-        // speech delivery is tracked in #756.
+        // pauses. Live processing uses fixed windows and bypasses these thresholds.
         config.redemption_time = Duration::from_millis(redemption_time_ms as u64);
         config.pre_speech_pad = Duration::from_millis(300);   // Pre-speech padding for context
         config.post_speech_pad = Duration::from_millis(400);  // Increased: more context at end
@@ -74,6 +82,7 @@ impl ContinuousVadProcessor {
 
         Ok(Self {
             session,
+            realtime: false,
             chunk_size: vad_chunk_size,
             sample_rate: input_sample_rate, // Store input rate for resampling ratio in resample_to_16k()
             buffer: Vec::with_capacity(vad_chunk_size * 2),
@@ -87,7 +96,7 @@ impl ContinuousVadProcessor {
         })
     }
 
-    /// Process incoming audio samples and return any complete speech segments
+    /// Process incoming audio and return complete speech segments or live windows.
     /// Handles resampling from input sample rate to 16kHz for VAD processing
     pub fn process_audio(&mut self, samples: &[f32]) -> Result<Vec<SpeechSegment>> {
         // Resample to 16kHz if needed
@@ -98,6 +107,15 @@ impl ContinuousVadProcessor {
         };
 
         self.buffer.extend_from_slice(&resampled_audio);
+        if self.realtime {
+            let segment_samples = LIVE_MAX_SEGMENT_DURATION_MS as usize
+                * VAD_SAMPLE_RATE as usize / 1_000;
+            let mut segments = Vec::new();
+            while self.buffer.len() >= segment_samples {
+                segments.push(self.take_realtime_segment(segment_samples));
+            }
+            return Ok(segments);
+        }
         let mut completed_segments = Vec::new();
 
         // Process complete 30ms chunks (480 samples at 16kHz)
@@ -112,6 +130,19 @@ impl ContinuousVadProcessor {
         }
 
         Ok(completed_segments)
+    }
+
+    fn take_realtime_segment(&mut self, sample_count: usize) -> SpeechSegment {
+        let start_sample = self.processed_samples;
+        let samples = self.buffer.drain(..sample_count).collect();
+        self.processed_samples += sample_count;
+        SpeechSegment {
+            samples,
+            start_timestamp_ms: start_sample as f64 * 1000.0 / VAD_SAMPLE_RATE as f64,
+            end_timestamp_ms: self.processed_samples as f64 * 1000.0 / VAD_SAMPLE_RATE as f64,
+            // This denotes unfiltered live audio, not a Silero probability.
+            confidence: 1.0,
+        }
     }
 
     /// Improved resampling from input sample rate to 16kHz with anti-aliasing
@@ -166,6 +197,13 @@ impl ContinuousVadProcessor {
 
     /// Flush any remaining audio and return final speech segments
     pub fn flush(&mut self) -> Result<Vec<SpeechSegment>> {
+        if self.realtime {
+            return Ok(if self.buffer.is_empty() {
+                Vec::new()
+            } else {
+                vec![self.take_realtime_segment(self.buffer.len())]
+            });
+        }
         debug!("VAD flush: in_speech={}, current_speech_len={}, buffer_len={}, speech_segments_queued={}",
               self.in_speech, self.current_speech.len(), self.buffer.len(), self.speech_segments.len());
 
@@ -447,6 +485,54 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn realtime_windows_preserve_quiet_audio_and_flush_tail_once() {
+        let mut processor = ContinuousVadProcessor::new_realtime(16000).unwrap();
+        // Quiet signal deliberately below speech thresholds, with irregular input
+        // boundaries. Every sample must survive once, with contiguous timestamps.
+        let audio: Vec<f32> = (0..(17 * 16000 + 137))
+            .map(|i| (i % 257) as f32 * 0.000001)
+            .collect();
+        let mut segments = Vec::new();
+        let mut received = 0;
+        for chunk in audio.chunks(997) {
+            received += chunk.len();
+            segments.extend(processor.process_audio(chunk).unwrap());
+            assert_eq!(segments.len(), received / 128000);
+            assert!(processor.buffer.len() < 128000);
+        }
+        assert_eq!(segments.len(), 2);
+        segments.extend(processor.flush().unwrap());
+        assert_eq!(segments.len(), 3);
+        assert!(processor.flush().unwrap().is_empty());
+        let mut restored = Vec::new();
+        for segment in segments {
+            assert_eq!(segment.start_timestamp_ms, restored.len() as f64 / 16.0);
+            restored.extend_from_slice(&segment.samples);
+            assert_eq!(segment.end_timestamp_ms, restored.len() as f64 / 16.0);
+        }
+        assert_eq!(restored, audio);
+    }
+
+    #[test]
+    fn realtime_windows_bound_long_sessions_at_capture_sample_rate() {
+        let mut processor = ContinuousVadProcessor::new_realtime(48000).unwrap();
+        let frame = vec![0.001; 4800]; // 100ms, like the live mixer
+        let mut count = 0;
+        for tick in 1..=7200 { // twelve minutes, including exact window boundaries
+            for segment in processor.process_audio(&frame).unwrap() {
+                assert_eq!(tick % 80, 0);
+                assert_eq!(segment.samples.len(), 128000);
+                assert_eq!(segment.start_timestamp_ms, count as f64 * 8000.0);
+                count += 1;
+                assert_eq!(segment.end_timestamp_ms, count as f64 * 8000.0);
+            }
+            assert!(processor.buffer.len() < 128000);
+        }
+        assert_eq!(count, 90);
+        assert!(processor.flush().unwrap().is_empty());
+    }
 
     /// Generate synthetic speech-like audio with alternating speech/silence
     fn generate_test_audio_with_speech(duration_seconds: f32, sample_rate: u32) -> Vec<f32> {

@@ -409,7 +409,7 @@ async fn transcribe_chunk_with_provider<R: Runtime>(
         chunk.data
     };
 
-    // Skip VAD processing here since the pipeline already extracted speech using VAD
+    // Live windows preserve all audio; let the recognition engine filter speech.
     let speech_samples = transcription_data;
 
     // Check for empty samples - improved error handling
